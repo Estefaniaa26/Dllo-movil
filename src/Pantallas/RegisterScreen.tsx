@@ -11,12 +11,14 @@ import {
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation } from '@react-navigation/native';
-import { UsuarioRegistrado } from '../Modelos/Cliente';
+import { useSQLiteContext } from 'expo-sqlite';
+import { buscarUsuarioPorCorreo, crearUsuario } from '../Contexto/database';
 
-const REGISTERED_USER_KEY = 'usuarioRegistrado';
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const LAST_REGISTERED_USER_KEY = 'ultimoUsuarioRegistrado';
 
 export default function RegisterScreen() {
+  const db = useSQLiteContext();
   const navigation = useNavigation<any>();
   const { width, height } = useWindowDimensions();
   const [correo, setCorreo] = useState('');
@@ -70,20 +72,30 @@ export default function RegisterScreen() {
       return;
     }
 
-    const usuarioGuardado = await AsyncStorage.getItem(REGISTERED_USER_KEY);
-
-    if (usuarioGuardado) {
-      const usuarioActual: UsuarioRegistrado = JSON.parse(usuarioGuardado);
-
-      if (usuarioActual.correo === correoLimpio) {
-        setMensajeError('Ese correo ya fue registrado.');
-        return;
-      }
+    const usuarioActual = await buscarUsuarioPorCorreo(db, correoLimpio);
+    if (usuarioActual) {
+      setMensajeError('Ese correo ya fue registrado.');
+      return;
     }
 
-    const usuario: UsuarioRegistrado = { correo: correoLimpio, password: passwordLimpio };
-    await AsyncStorage.setItem(REGISTERED_USER_KEY, JSON.stringify(usuario));
-    navigation.replace('Login');
+    try {
+      const usuarioId = await crearUsuario(db, correoLimpio, passwordLimpio);
+      await AsyncStorage.setItem(
+        LAST_REGISTERED_USER_KEY,
+        JSON.stringify({ correo: correoLimpio, password: passwordLimpio, usuarioId }),
+      );
+
+      Alert.alert('Registro exitoso', 'Tu cuenta fue creada correctamente.', [
+        {
+          text: 'Ir a iniciar sesion',
+          onPress: () => navigation.replace('Login'),
+        },
+      ]);
+    } catch (error) {
+      console.error('Error al registrar usuario', error);
+      setMensajeError('No fue posible completar el registro.');
+      Alert.alert('Registro no disponible', 'Intenta nuevamente en unos segundos.');
+    }
   };
 
   return (

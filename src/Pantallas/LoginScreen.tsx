@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Alert,
   ImageBackground,
+  KeyboardAvoidingView,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -11,28 +13,58 @@ import {
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation } from '@react-navigation/native';
-import { SesionActiva, UsuarioRegistrado } from '../Modelos/Cliente';
+import { useSQLiteContext } from 'expo-sqlite';
+import { SesionActiva } from '../Modelos/Cliente';
+import { validarUsuario } from '../Contexto/database';
+import { ACTIVE_SESSION_KEY, obtenerSesionActiva } from '../Contexto/session';
 
-const REGISTERED_USER_KEY = 'usuarioRegistrado';
-const ACTIVE_SESSION_KEY = 'sesionActiva';
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const LAST_REGISTERED_USER_KEY = 'ultimoUsuarioRegistrado';
 
 export default function LoginScreen() {
+  const db = useSQLiteContext();
   const navigation = useNavigation<any>();
   const { width, height } = useWindowDimensions();
   const [correo, setCorreo] = useState('');
   const [password, setPassword] = useState('');
   const [mensajeError, setMensajeError] = useState('');
+  const [cargando, setCargando] = useState(false);
+
+  useEffect(() => {
+    validarSesion();
+  }, []);
+
+  const validarSesion = async () => {
+    const sesion = await obtenerSesionActiva();
+    if (sesion) {
+      navigation.replace('Home');
+    }
+  };
 
   const handleLogin = async () => {
-    // Se normaliza el correo para evitar diferencias por mayusculas o espacios
+    if (cargando) {
+      return;
+    }
+
     const correoLimpio = correo.trim().toLowerCase();
     const passwordLimpio = password.trim();
     setMensajeError('');
 
-    if (!correoLimpio || !passwordLimpio) {
+    if (!correoLimpio && !passwordLimpio) {
       setMensajeError('Completa todos los campos para iniciar sesion.');
       Alert.alert('Campos incompletos', 'Completa todos los campos para iniciar sesion.');
+      return;
+    }
+
+    if (!correoLimpio) {
+      setMensajeError('Ingresa tu correo para iniciar sesion.');
+      Alert.alert('Correo requerido', 'Ingresa tu correo para iniciar sesion.');
+      return;
+    }
+
+    if (!passwordLimpio) {
+      setMensajeError('Ingresa tu contrasena para iniciar sesion.');
+      Alert.alert('Contrasena requerida', 'Ingresa tu contrasena para iniciar sesion.');
       return;
     }
 
@@ -41,33 +73,74 @@ export default function LoginScreen() {
       return;
     }
 
-    if (passwordLimpio.length < 4) {
-      setMensajeError('La contrasena debe tener al menos 4 caracteres.');
-      return;
-    }
+    try {
+      setCargando(true);
+      const usuarioDb = await validarUsuario(db, correoLimpio, passwordLimpio);
 
-    const data = await AsyncStorage.getItem(REGISTERED_USER_KEY);
+      if (usuarioDb) {
+        const sesion: SesionActiva = {
+          autenticado: true,
+          correo: usuarioDb.correo,
+          usuarioId: usuarioDb.id,
+        };
 
-    if (!data) {
-      setMensajeError('Primero debes crear una cuenta.');
-      return;
-    }
+        await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(sesion));
+        navigation.replace('Home');
+        return;
+      }
 
-    const usuario: UsuarioRegistrado = JSON.parse(data);
+      const ultimoRegistro = await AsyncStorage.getItem(LAST_REGISTERED_USER_KEY);
+      if (ultimoRegistro) {
+        const respaldo: Partial<{ correo: string; password: string; usuarioId: number }> =
+          JSON.parse(ultimoRegistro);
+        const coincideRespaldo =
+          respaldo.correo === correoLimpio && respaldo.password === passwordLimpio;
 
-    if (correoLimpio !== usuario.correo || password !== usuario.password) {
+        if (coincideRespaldo) {
+          const sesion: SesionActiva = {
+            autenticado: true,
+            correo: correoLimpio,
+            usuarioId: typeof respaldo.usuarioId === 'number' ? respaldo.usuarioId : 1,
+          };
+
+          await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(sesion));
+          navigation.replace('Home');
+          return;
+        }
+      }
+
       setMensajeError('Las credenciales no son correctas.');
-      return;
+    } catch (error) {
+      console.error('Error al iniciar sesion', error);
+      const ultimoRegistro = await AsyncStorage.getItem(LAST_REGISTERED_USER_KEY);
+      if (ultimoRegistro) {
+        try {
+          const respaldo: Partial<{ correo: string; password: string; usuarioId: number }> =
+            JSON.parse(ultimoRegistro);
+          const coincideRespaldo =
+            respaldo.correo === correoLimpio && respaldo.password === passwordLimpio;
+
+          if (coincideRespaldo) {
+            const sesion: SesionActiva = {
+              autenticado: true,
+              correo: correoLimpio,
+              usuarioId: typeof respaldo.usuarioId === 'number' ? respaldo.usuarioId : 1,
+            };
+
+            await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(sesion));
+            navigation.replace('Home');
+            return;
+          }
+        } catch (parseError) {
+          console.error('Error leyendo respaldo de registro', parseError);
+        }
+      }
+
+      setMensajeError('No fue posible iniciar sesion.');
+      Alert.alert('Inicio de sesion no disponible', 'Intenta nuevamente en unos segundos.');
+    } finally {
+      setCargando(false);
     }
-
-    const sesion: SesionActiva = {
-      autenticado: true,
-      correo: usuario.correo,
-    };
-
-    // Se guarda la sesion para mantener el acceso al volver a abrir la app
-    await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(sesion));
-    navigation.replace('Home');
   };
 
   return (
@@ -77,14 +150,20 @@ export default function LoginScreen() {
       imageStyle={styles.backgroundImage}
       resizeMode="cover"
     >
-      <View style={[styles.overlay, { minHeight: height }]}>
+      <KeyboardAvoidingView
+        style={[styles.overlay, { minHeight: height }]}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
         <View style={styles.card}>
           <View style={styles.logoContainer}>
-            <Text style={styles.logoText}>👤</Text>
+            <View style={styles.avatarIcon}>
+              <View style={styles.avatarHead} />
+              <View style={styles.avatarBody} />
+            </View>
           </View>
 
           <Text style={styles.title}>Iniciar sesion</Text>
-          <Text style={styles.subtitle}>Ingresa con tu cuenta para gestionar clientes.</Text>
+          <Text style={styles.subtitle}>Ingresa para ver y gestionar tu tienda.</Text>
 
           <TextInput
             placeholder="Correo electronico"
@@ -98,7 +177,9 @@ export default function LoginScreen() {
             }}
             placeholderTextColor="#8c8fa7"
             autoCapitalize="none"
+            autoCorrect={false}
             keyboardType="email-address"
+            textContentType="emailAddress"
           />
 
           <TextInput
@@ -113,33 +194,32 @@ export default function LoginScreen() {
               }
             }}
             placeholderTextColor="#8c8fa7"
+            autoCorrect={false}
+            textContentType="password"
           />
 
           {mensajeError ? <Text style={styles.errorText}>{mensajeError}</Text> : null}
 
-          <TouchableOpacity style={[styles.button, styles.loginButton]} onPress={handleLogin}>
-            <Text style={styles.buttonText}>Entrar</Text>
+          <TouchableOpacity
+            style={[styles.button, styles.loginButton, cargando ? styles.buttonDisabled : null]}
+            onPress={handleLogin}
+            disabled={cargando}
+          >
+            <Text style={styles.buttonText}>{cargando ? 'Ingresando...' : 'Entrar'}</Text>
           </TouchableOpacity>
 
           <TouchableOpacity onPress={() => navigation.navigate('Register')}>
-            <Text style={styles.linkText}>No tienes cuenta? Registrate</Text>
+            <Text style={styles.linkText}>Crear cuenta</Text>
           </TouchableOpacity>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </ImageBackground>
   );
 }
 
 const styles = StyleSheet.create({
-  background: {
-    flex: 1,
-    width: '100%',
-  },
-
-  backgroundImage: {
-    opacity: 0.97,
-  },
-
+  background: { flex: 1, width: '100%' },
+  backgroundImage: { opacity: 0.97 },
   overlay: {
     flex: 1,
     justifyContent: 'center',
@@ -147,7 +227,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255, 244, 250, 0.12)',
     width: '100%',
   },
-
   card: {
     backgroundColor: 'rgba(255, 251, 253, 0.92)',
     borderRadius: 28,
@@ -158,7 +237,6 @@ const styles = StyleSheet.create({
     maxWidth: 430,
     alignSelf: 'center',
   },
-
   logoContainer: {
     width: 78,
     height: 78,
@@ -171,26 +249,35 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#e5d9ef',
   },
-
-  logoText: {
-    fontSize: 30,
-    color: '#7c6ca8',
+  avatarIcon: { alignItems: 'center', justifyContent: 'center' },
+  avatarHead: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: '#8b5fc9',
+    marginBottom: 4,
   },
-
+  avatarBody: {
+    width: 34,
+    height: 18,
+    borderTopLeftRadius: 18,
+    borderTopRightRadius: 18,
+    borderBottomLeftRadius: 10,
+    borderBottomRightRadius: 10,
+    backgroundColor: '#8b5fc9',
+  },
   title: {
     fontSize: 30,
     textAlign: 'center',
     color: '#7869a4',
     fontWeight: '800',
   },
-
   subtitle: {
     textAlign: 'center',
     color: '#8b7d99',
     marginTop: 8,
-    marginBottom: 24,
+    marginBottom: 8,
   },
-
   input: {
     backgroundColor: '#fffdfd',
     padding: 15,
@@ -200,7 +287,6 @@ const styles = StyleSheet.create({
     borderColor: '#e7dcef',
     color: '#756c87',
   },
-
   errorText: {
     color: '#c96f86',
     marginTop: -2,
@@ -208,27 +294,18 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textAlign: 'center',
   },
-
   button: {
     padding: 15,
     borderRadius: 16,
     alignItems: 'center',
     marginTop: 4,
   },
-
-  loginButton: {
-    backgroundColor: '#d98fa7',
-  },
-
-  buttonText: {
-    color: '#fff',
-    fontWeight: '700',
-    fontSize: 16,
-  },
-
+  loginButton: { backgroundColor: '#d98fa7' },
+  buttonDisabled: { opacity: 0.75 },
+  buttonText: { color: '#fff', fontWeight: '700', fontSize: 16 },
   linkText: {
     textAlign: 'center',
-    color: '#7d86a8',
+    color: '#cf8aa0',
     marginTop: 18,
     fontWeight: '600',
   },
